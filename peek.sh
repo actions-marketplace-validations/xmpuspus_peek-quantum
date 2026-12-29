@@ -23,7 +23,7 @@
 # It says GOOD (exit 0), BAD (exit 1), or STOP when it could
 # not tell (exit 2). For a slow program, set PEEK_WAIT=60.
 # It needs sh, awk, od, and Perl or nc.
-# Version 0.5.0, MIT License
+# Version 0.5.1, MIT License
 # https://github.com/xmpuspus/peek-quantum
 
 # How it works: the first message of a connection is readable, and it lists the locks that a program offers.
@@ -394,6 +394,22 @@ listen() { # proxy|direct
   port=$(cat "$d/port" 2>/dev/null) || cannot "I cannot listen on this computer."
 }
 
+# Read at most the first request line. Match the protocol too, since RTSP also uses OPTIONS.
+http_line() {
+  od -An -v -tu1 -N8192 "$1" | awk '
+    { for (i=1; i<=NF; i++) {
+        n++
+        if ($i==10) { sub(/\r$/, "", line); done=1; exit }
+        if (($i<32 && $i!=13) || $i>126 || (n==1 && ($i<65 || $i>90))) { other=1; exit }
+        line=line sprintf("%c",$i)
+      }
+    }
+    END {
+      if (other) exit
+      if (!done) { if (n<8192) print "more"; exit }
+      if (line ~ /^[A-Z][A-Z0-9_-]* [!-~]+ HTTP\/1\.[01]$/ || line=="PRI * HTTP/2.0") print "yes"
+    }'
+}
 # Run a program, and keep its first message. We never answer it, so the program gets no further.
 catch() { # COMMAND...
   # In "docker run", put our settings in place of a mark. As arguments, they win over the settings of the image and of docker.
@@ -409,9 +425,13 @@ catch() { # COMMAND...
     esac
   done
   { [ "$has_perl" ] || own_locale; keep_group "$d/program" "$@"; } >/dev/null 2>"$d/log" </dev/null &
-  i=0 over=0 caught=
+  i=0 over=0 caught='' http=''
   while [ $i -lt "${wait}0" ]; do
-    offered=$(locks_in 01 "$d/hello"); [ "$offered" = unfinished ] || break
+    offered=$(locks_in 01 "$d/hello")
+    if [ "$offered" = other ]; then
+      http=$(http_line "$d/hello")
+      [ "$http" = more ] || break
+    elif [ "$offered" != unfinished ]; then break; fi
     case $(cat "$d/wants") in ''|CONNECT*) ;; *) break;; esac
     [ ! -e "$d/program.end" ] || over=$((over + 1)); [ $over -lt 4 ] || break
     sleep 0.1; i=$((i + 1))
@@ -423,14 +443,51 @@ catch() { # COMMAND...
 
 # ---- The five checks ----
 
+# Expand valid IPv6 literals in current checks and in saved peek-v1 reports.
+ip_words='
+    function ipv6(s,    tail,b,i,k,left,right,n,m,a,out) {
+      s=tolower(s)
+      if (s !~ /:/ || s ~ /[^0-9a-f:.]|:::/) return ""
+      if (s ~ /\./) {
+        tail=s; sub(/^.*:/,"",tail)
+        if (split(tail,b,/[.]/)!=4) return ""
+        for (i=1;i<=4;i++) if (b[i]!~/^[0-9]+$/ || b[i]~/^0./ || b[i]+0>255) return ""
+        s=substr(s,1,length(s)-length(tail)) sprintf("%x:%x",256*b[1]+b[2],256*b[3]+b[4])
+      }
+      k=index(s,"::")
+      if (k) {
+        left=substr(s,1,k-1); right=substr(s,k+2)
+        if (index(right,"::")) return ""
+        n=(left=="" ? 0 : split(left,a,":")); m=(right=="" ? 0 : split(right,b,":"))
+        if (n+m>=8) return ""
+        for (i=n+1;i<=8-m;i++) a[i]="0"
+        for (i=1;i<=m;i++) a[8-m+i]=b[i]
+      } else if (split(s,a,":")!=8) return ""
+      for (i=1;i<=8;i++) {
+        if (length(a[i])>4 || a[i]!~/^[0-9a-f]+$/) return ""
+        sub(/^0+/,"",a[i]); out=out (i==1 ? "" : ":") (a[i]=="" ? "0" : a[i])
+      }
+      return out
+    }
+    function endpoint(value,    host,key) {
+      host=value; sub(/:[0-9]+$/, "", host)
+      if (host !~ /:/) return value
+      key=ipv6(host)
+      return key=="" ? "" : key substr(value,length(host)+1)
+    }'
+ipv6() {
+  printf '%s\n' "$1" | awk "$ip_words"'{ key=ipv6($0); if (key=="") exit 1; print key }'
+}
 # Split https://example.com:8443/page into a host and a port.
 address() { # ADDRESS DEFAULT_PORT
+  literal=''
   host=${1#*://}; host=${host%%[/?#]*}; host=${host##*@} port=$2
   case $host in \[\]*|\[*[!0-9A-Fa-f:.]*\]*) ;; \[*\]|\[*\]:[0-9]*)   # an IPv6 address, such as [::1]:443
     port=${host##*\]}; port=${port#:}; port=${port:-$2} host=${host#\[}; host=${host%%\]*}
+    literal=$(ipv6 "$host") || cannot "\"$(shown "$1")\" is not a server address"
     case $port in *[!0-9]*) host='';; *) real_port "$1"; return;; esac;;
   esac
-  case $host in *:*) port=${host##*:} host=${host%:*};; esac
+  case $host in *:*:*) cannot "\"$(shown "$1")\" is not a server address";; *:*) port=${host##*:} host=${host%:*};; esac
   case $host:$port in :*|*[!A-Za-z0-9.:_-]*|*:|*:*[!0-9]*|-*) cannot "\"$(shown "$1")\" is not a server address";; esac
   real_port "$1"
 }
@@ -728,11 +785,11 @@ start_report() {
 }
 destination() {
   while [ "${port#0}" != "$port" ]; do port=${port#0}; done
-  target=$(printf '%s:%s' "$host" "$port" | tr '[:upper:]' '[:lower:]')
+  target=$(printf '%s:%s' "${literal:-$host}" "$port" | tr '[:upper:]' '[:lower:]')
 }
-first_peer() { # answer group
+first_peer() { # answer group [side [coverage]]
   [ -n "$report" ] || return 0
-  printf 'peer\t%s\t%s\t%s\t%s\t1\t%s\nend\t-\tcomplete\t1\n' "$app" "$target" "$1" "$2" "${3:--}" >>"$report" ||
+  printf 'peer\t%s\t%s\t%s\t%s\t1\t%s\nend\t-\t%s\t1\n' "$app" "$target" "$1" "$2" "${3:--}" "${4:-complete}" >>"$report" ||
     cannot "I could not write the report."
 }
 check_app() { # The application supplies the group from its own completed connection.
@@ -755,13 +812,14 @@ compare_reports() {
   [ -f "$1" ] && [ -f "$2" ] || cannot "give me two report files."
   case $1 in /*) before=$1;; *) before=./$1;; esac
   case $2 in /*) after=$2;; *) after=./$2;; esac
-  awk -F '\t' '
+  awk -F '\t' "$ip_words"'
     function fail() { broken=1; exit 2 }
     FNR==1 {
       f++
       if (NF!=5 || $1!="peek-v1" || $2!~/^(run|all|image|app)$/) fail()
-      if ($2=="image" && ($4!~/^[a-z0-9]+\/[a-z0-9_]+$/ || $5!~/^sha256:[0-9a-f]+$/ || length($5)!=71)) fail()
+      if ($2=="image" && ($4!~/^[a-z0-9]+\/[a-z0-9_]+(\/[a-z0-9_.-]+)?$/ || $5!~/^sha256:[0-9a-f]+$/ || length($5)!=71)) fail()
       if ($2!="image" && ($4!="-" || $5!="-")) fail()
+      $3=endpoint($3); if ($3=="") fail()
       scope=$2 FS $3 FS $4
       if (f==2 && scope!=first) fail()
       first=scope; expect=$3; image[f]=$5; mode=$2; next
@@ -774,6 +832,9 @@ compare_reports() {
     {
       if (NF!=7 || $1!="peer" || $2!~/^[A-Za-z0-9_.+-]+$/ || $3!~/^[A-Za-z0-9_.:-]+:[0-9]+$/ ||
           $4!~/^(GOOD|BAD)$/ || $5=="" || $6!~/^[1-9][0-9]*$/) fail()
+      $3=endpoint($3); if ($3=="") fail()
+      # Older versions could label a refusal as complete without a successful replay.
+      if ($5=="refused" || $5=="unconfirmed") fail()
       count[f]+=$6
       if ($3==expect || expect=="-") met[f]=1
       k=$2 " " $3; keys[k]=1; seen[f,k]=1
@@ -856,8 +917,10 @@ check_command() { # LABEL ADDRESS_OF_THIS_COMPUTER COMMAND...
   fi
   case $offered in
     unfinished) nothing "$label";;
-    other) case $(hex -N4 "$d/hello") in
-        47455420|504f5354|48454144|50555420) bad "$label talks without any lock." "It uses plain HTTP, so anybody on the way can read it today.";; esac
+    other) if [ "$http" = yes ]; then
+        [ "$mode" != proxy ] || first_peer BAD HTTP
+        bad "$label talks without any lock." "It uses plain HTTP, so anybody on the way can read it today."
+      fi
       cannot "$label sent something that is not TLS.";;
   esac
   ours=$(list_age "$offered")
@@ -886,9 +949,12 @@ check_command() { # LABEL ADDRESS_OF_THIS_COMPUTER COMMAND...
       [ "$ours" != new ] || cannot "$label offers the new lock, but $problem."
       if [ "$answer" = refused ]; then
         answer_to "$host" "$port" new
-        first_peer BAD refused "program side at least"
-        [ "$(lock_age "$answer")" != new ] || bad "$label offers only old locks." "$host accepts only the new one." "$later" "Fixes: $fixes"
+        if [ "$(lock_age "$answer")" = new ]; then
+          first_peer BAD refused "program side at least" partial
+          bad "$label offers only old locks." "$host refused the replay and accepted the new lock in a separate check." "$later" "Fixes: $fixes"
+        fi
       fi
+      first_peer BAD unconfirmed "program side at least" partial
       bad "$label offers only old locks." "$problem, so I did not check that side." "$later" "Fixes: $fixes";;
   esac
   # Which side has to change?
@@ -1019,7 +1085,10 @@ check_image() {
   fi
   if [ $# -gt 0 ]; then
     if [ "$report" ]; then
-      meta=$($box image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' "$image") || cannot "cannot read the local image ID."
+      # Some Podman versions lack the optional Variant field in their inspection template.
+      meta=$($box image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}{{with .Variant}}/{{.}}{{end}}' "$image" 2>/dev/null) ||
+        { [ "$box" = podman ] && meta=$($box image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' "$image"); } ||
+        cannot "cannot read the local image ID."
       image=${meta%% *} system=${meta#* } id=${image#sha256:}
       case $id in *[!0-9a-f]*) cannot "cannot read the image ID.";; esac
       [ "${#id}" = 64 ] && [ "$system" != "${system#*/}" ] || cannot "cannot read the image platform."
@@ -1110,6 +1179,7 @@ relay='
       unlink "$dir/turn.new"; note("turn.new", ++$turn . " " . keys(%family) . " $slow\n"); rename "$dir/turn.new", "$dir/turn";
       for (!%family ? () : lines("-a", "-i", "-p", join ",", keys %family)) { my ($c, $pid, $from, $to) = @$_;
         next if !$family{$pid} || $seen{"$c $to"}++ || $to =~ /^(127\.|\[::1\]|\[(0000:){7}0001\]|.*:53$)/;
+        $c = "-" if $c =~ /[\t\r\n]/;
         note("around", "STOP\t$c\t$to\twent around me\n") }
       select undef, undef, undef, 0.05 } }
   $SIG{TERM} = sub { kill TERM => $watch; exit };
@@ -1122,7 +1192,7 @@ relay='
     $port ||= $tunnel ? 443 : 80; note("$id.to", "$host $port $how\n");
     # Which program is it? Look before we answer, because a fast one is gone after that.
     for (lines("-iTCP:" . $in->peerport)) { note("$id.who", "$_->[0]\n") if $_->[2] == $in->peerport && $_->[3] eq "127.0.0.1:" . $in->sockport }
-    my $out = IO::Socket::IP->new(PeerHost => $host, PeerPort => $port, Timeout => 10);
+    my $out = IO::Socket::IP->new(PeerHost => $host, PeerPort => $port, Timeout => 10, $host =~ /:/ ? (GetAddrInfoFlags => 0) : ());
     if (!$out) { note("$id.down", ""); syswrite $in, "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n"; exit }
     if ($tunnel) { syswrite $in, "HTTP/1.1 200 OK\r\n\r\n" }
     else { $head =~ s{^(\S+) http://[^/ ]*/?}{$1 /}; $head =~ s{\r\n(?:Connection|Proxy-[\w-]+):[^\r]*}{}gi;
@@ -1132,8 +1202,14 @@ relay='
     my $chunked = $head =~ /\r\nTransfer-Encoding:/i; my ($rest, $part) = (0, "");   # chunked: a size, that many bytes, and so on, until size 0
     my $leave = sub { kill KILL => getppid; exit };
     my $back = fork; my ($from, $dest, $name) = $back ? ($out, $in, "answer") : ($in, $out, "hello"); my $kept = 0;
-    my $first = 1;
+    my $first = 1; my $prefix = "";
     while (sysread $from, my $bytes, 65536) {
+      # Only mark the protocol. Never record a plain request, even when its method spans reads.
+      if ($tunnel && !$back && defined $prefix) {
+        $prefix .= substr($bytes, 0, 8192 - length($prefix));
+        note("$id.http", "1") if $prefix =~ m{^(?:[A-Z][A-Z0-9_-]* [!-~]+ HTTP/1\.[01]|PRI \* HTTP/2\.0)\r?\n};
+        undef $prefix if $prefix =~ /^[^A-Z]|\n/ || length($prefix) >= 8192;
+      }
       $first = 0 if $back && !$tunnel && $first && ($bytes =~ s{^((?:HTTP/1\.\d 1(?:.+\r\n)+\r\n)*HTTP/1\.\d [2-5].*\r\n)}{$1Connection: close\r\n} || $bytes !~ m{^HTTP/1\.\d 1});
       if (!$tunnel && !$back && $chunked) {
         ($part, $bytes) = ($part . $bytes, "");
@@ -1187,7 +1263,9 @@ check_all() { # COMMAND...
   # A Control-C can end the "wait" at the same moment as the command. Then ask for the exit code again.
   if [ "$code" = 130 ]; then again=0; wait $command 2>/dev/null || again=$?; [ "$again" = 127 ] || code=$again; fi
   # Look at least two more times. If a program of the command still runs in the background, give it some time to end.
-  i=0 first='' running=0 slow=0 stopped=''; [ "$code" != 130 ] || stopped=yes
+  # An interactive program can use Control-C as input. Keep the interruption for a saved report.
+  [ "$report" ] || stopped=''
+  i=0 first='' running=0 slow=0; [ "$code" != 130 ] || stopped=yes
   while [ $i -lt "${wait}0" ] && [ -z "$stopped" ]; do
     read -r turn running slow 2>/dev/null <"$d/turn" || turn=0
     [ "$first" ] || first=$turn; [ "$turn" -lt $((first + 2)) ] || [ "$running" != 0 ] || break
@@ -1198,12 +1276,26 @@ check_all() { # COMMAND...
   # One line for each connection: the word, the program, the server and its lock. Then count the same lines.
   : >"$d/peers" || cannot "cannot prepare the results."
   : >>"$d/around"; for to in "$d/around" "$d"/*.to; do
-    [ "$to" != "$d/around" ] || { cat "$to"; continue; }
+    if [ "$to" = "$d/around" ]; then
+      cat "$to"
+      if [ "$report" ]; then
+        awk -F '\t' "$ip_words"'NF==4 {
+          dest=""
+          if ($3~/^[A-Za-z0-9_.:%\[\]-]+:[0-9]+$/) {
+            gsub(/[][]/,"",$3)
+            dest=($3 ~ /%/ ? $3 : endpoint($3))
+          }
+          printf "%s\t%s\tSTOP\twent around me\t-\n", ($2~/^[A-Za-z0-9_.+-]+$/ ? $2 : "-"), (dest=="" ? "-" : dest)
+        }' "$to" >>"$d/peers"
+      fi
+      continue
+    fi
     [ -e "$to" ] || break
     id=${to%.to} who=; read -r host port how <"$to"; [ ! -s "$id.who" ] || who=$(awk 'NR == 1 { print $1 }' "$id.who")
     while [ "${port#0}" != "$port" ]; do port=${port#0}; done
     peer=$host:$port side=-
-    if [ "$how" != CONNECT ] && [ ! -e "$id.down" ]; then answer=BAD lock="no lock, plain HTTP"; [ "$port" = 80 ] || host=$host:$port
+    case $host in *:*) if addr=$(ipv6 "$host"); then peer=$addr:$port; else : >"$id.down"; fi;; esac
+    if { [ "$how" != CONNECT ] || [ -e "$id.http" ]; } && [ ! -e "$id.down" ]; then answer=BAD lock="no lock, plain HTTP"; [ "$port" = 80 ] || host=$host:$port
     elif [ -e "$id.down" ] || [ ! -s "$id.hello" ] || [ ! -s "$id.answer" ]; then answer=STOP lock="did not connect"
     else
       lock=$(locks_in 02 "$id.answer") offered=$(locks_in 01 "$id.hello")
@@ -1242,6 +1334,8 @@ check_all() { # COMMAND...
     printf '%s\n' "$rest" | awk -F '\t' -v n="$times" '{ printf "  %-15s %-28s %s%s\n", $1, $2, $3, (n > 1 ? ", " n " times" : "") }'
   done <"$d/table"
   echo
+  # After the child exits, an interrupt while we write a report must leave it without a complete footer.
+  [ -z "$report" ] || trap 'exit 2' INT
   coverage=complete gap='' missing=''
   if [ "$expected" ] && ! awk -F '\t' -v dest="$expected" 'tolower($2)==dest && $3!="STOP" {found=1} END {exit !found}' "$d/peers"; then
     missing="expected $expected but I did not see a result for it."
