@@ -790,6 +790,19 @@ class Whole(Case):
             self.check("STOP", self.peek("all", "true", path=self.path("nc", "true")), "I need Perl")
 
     def test_a_program_that_goes_around(self):
+        def check_bypass(done, proxied, direct):
+            self.check("STOP", done, "Your command made 2 connections:")
+            self.assertRegex(done.stdout, rf"\n  GOOD  \S+ +{re.escape(proxied)} +X25519MLKEM768\n")
+            self.assertRegex(done.stdout, rf"\n  STOP  \S+ +{re.escape(direct)} +went around me\n")
+            reasons = ["STOP: I could not check 1 of 2 connections."]
+            if sys.platform == "linux":
+                # A child can exit while Peek retries a denied read of /proc. That warning takes priority over the count.
+                reasons.append(
+                    "STOP: Your command started a program that hides its connections from me. "
+                    "A program does that if it runs as another user, for example with sudo."
+                )
+            self.assertIn(done.stdout.splitlines()[-1], reasons)
+
         # The script leaves out addresses of this computer, so this server needs the outside address. No message leaves here.
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
             try:
@@ -812,10 +825,10 @@ class Whole(Case):
                 # This is the PATH of cron. On a Mac, it does not have the folder of lsof.
                 done = self.peek("all", "sh", "-c", command, path="/usr/bin:/bin", PEEK_REPORT="bypass")
         report = (self.dir / "bypass").read_text()
-        self.assertIn(f"\t{here}:{port}\tSTOP\twent around me\t1\t-", report)
+        self.assertIn(f"\t{new}\tGOOD\tX25519MLKEM768\t1\t-\n", report)
+        self.assertIn(f"\t{here}:{port}\tSTOP\twent around me\t1\t-\n", report)
         self.assertTrue(report.endswith("end\t0\tpartial\t2\n"))
-        self.check("STOP", done, "I could not check 1 of 2 connections.")
-        self.assertRegex(done.stdout, rf"  STOP  \S+ +{here}:{port} +went around me\n")
+        check_bypass(done, new, f"{here}:{port}")
         # The child has its own session, and it is gone before its parent.
         with socket.create_server((here, 0)) as door, serve(picks(NEW, OLD)) as new:
             port = door.getsockname()[1]
@@ -823,7 +836,7 @@ class Whole(Case):
             start = f'import subprocess, sys; subprocess.run([sys.executable, "-c", {child!r}], start_new_session=True)'
             steps = f"{sys.executable} {self.write('start.py', start)}; {' '.join(map(str, self.client()))} {new} {self.dir}/first"
             done = self.peek("all", "sh", "-c", steps)
-        self.check("STOP", done, "I could not check 1 of 2 connections.")
+        check_bypass(done, new, f"{here}:{port}")
 
     def test_plain_requests_stay_apart(self):
         # Server A ignores "Connection: close". The program then sends a request for B, with a password, on the same line.
@@ -1131,11 +1144,16 @@ else:
             line.recv(1)
 
         client = self.client()
-        keep = 'open("all", "wb").write(b"".join(iter(lambda: s.recv(9999), b"")))'
+        # Measure the recording in the client. Extra short-lived commands can trigger a Linux process warning.
+        keep = """
+from pathlib import Path
+Path("all").write_bytes(b"".join(iter(lambda: s.recv(9999), b"")))
+answer, = Path(os.environ["TMPDIR"]).rglob("*.answer")
+print(answer.stat().st_size, answer)
+"""
         self.write("client.py", (self.dir / "client.py").read_text().replace('print("got", s.recv(10))', keep))
         with serve(answer) as host:
-            look = f'{" ".join(map(str, client))} {host} {self.dir}/first; find "$TMPDIR" -name "*.answer" -exec wc -c "{{}}" ";"'
-            done = self.peek("all", "sh", "-c", look)
+            done = self.peek("all", *client, host, self.dir / "first")
         self.check("GOOD", done)
         self.assertEqual((self.dir / "all").read_bytes(), reply(NEW) + data)
         self.assertRegex(done.stdout, r"(?m)^ *70000 .*\.answer$")  # SECURITY.md gives this limit
