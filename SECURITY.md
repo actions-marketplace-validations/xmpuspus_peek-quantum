@@ -11,6 +11,9 @@ For a wrong BAD or a wrong STOP, open a normal issue.
 | Check | GOOD means |
 |---|---|
 | `run`, and `image` with a command | This program and this server picked the new lock a moment ago, for the first connection of the command |
+| `expect` | Peek saw a result for the requested host and port. The limits of the chosen check still apply. |
+| `compare` | The second report has a GOOD for each earlier program and destination and only GOOD rows. |
+| `app` | The group that your application reports is on the list of new groups. Peek trusts the input. |
 | `all` | Every connection in the table used the new lock |
 | `run` with `PEEK`, `image` without a command, or no words | This program offers the new lock. The server must accept it too |
 | `server` | This server accepted the new lock a moment ago, in a first message that is as long as the one of most programs. If the name has several addresses, that is true for each one that answered, up to 16 |
@@ -47,7 +50,7 @@ For a wrong BAD or a wrong STOP, open a normal issue.
 - If your command fails before it connects, `run` shows one line that it printed, at most 200 letters. It leaves out the password of an address, and the text after words such as `password=` or `token:`. It cannot know each form of a secret, so read that line before you share it.
 - It listens on `127.0.0.1` only, for one connection, for a few seconds. Another program on the same computer could connect first and spoil the answer.
 - `all` lets your command do its real work. A small proxy on `127.0.0.1` passes everything through until the command ends. It cannot open the traffic, because it does not have a key.
-- For each connection, `all` keeps the address, the name of the program and the first encrypted part, at most 70 KB in each direction. It never keeps plain text, and it deletes everything at the end.
+- `all` temporarily stores the address, program name and up to 70 KB of encrypted traffic in each direction. It removes that data at the end. A report you requested stays on disk.
 - `all` does not show connections that stay on your own computer. A stranger on the network cannot record them.
 - If your command offers only old locks to a server, `all` sends that server a first message of its own. It does this after the command ends.
 - For plain HTTP, `all` passes on one request for each connection. It adds "Connection: close", so that your program opens a new one.
@@ -57,6 +60,7 @@ For a wrong BAD or a wrong STOP, open a normal issue.
 - `image` runs a container without the start script of the image. Your variables and folders stay outside.
 - On Linux, that container uses the network of your computer. So check only images that you trust.
 - It writes to one new temporary folder, and it removes that folder at the end.
+- `PEEK_REPORT` can include private program names, hosts, ports and image IDs. Peek does not sign reports. Compare only trusted reports.
 - It does not send reports, and it does not look for updates.
 - The MCP server (`mcp/server.pl`) can check servers, SSH and the tools on this computer. It cannot start `run`, `all`, `image`, `fix` or `repo`.
 - The MCP server accepts only a kind of server, a host name and a port. It refuses an address with a user or a password. It starts the script without a shell in between.

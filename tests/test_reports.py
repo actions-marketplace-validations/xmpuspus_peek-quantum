@@ -1,0 +1,115 @@
+"""Test destinations and reports on local connections."""
+
+from tests.helpers import NEW, OLD, Case, hello, picks, serve
+
+
+class Reports(Case):
+    def test_application(self):
+        self.check("GOOD", self.peek("expect", "my.service:0443", "app", "my.service", "11ec"))
+        self.check("STOP", self.peek("app", "my.service", "11ec", PEEK_REPORT="/dev/null"))
+        for group in ("0100", "0101"):
+            self.check("BAD", self.peek("app", "my.service", group, PEEK_REPORT=group))
+        self.check("BAD", self.peek("compare", "0100", "0101"), "CHANGED", "0100", "0101")
+        self.check("GOOD", self.peek("expect", "my.service", "app", "my.service", "11ec", path=self.path()))
+        self.check("GOOD", self.peek("app", "my.service", "11ec", PEEK_REPORT="after"), "app reported", "X25519MLKEM768")
+        self.check("BAD", self.peek("app", "my.service", "001d", PEEK_REPORT="before"), "X25519")
+        self.check("GOOD", self.peek("compare", "before", "after"), "IMPROVED")
+        self.check("STOP", self.peek("app", "my.service", "0000"))
+        self.check("STOP", self.peek("app", "my.service", "11ec-missing"))
+        self.check("STOP", self.peek("expect", "my.service", "app", "other.service", "11ec"))
+        self.check("STOP", self.peek("app", "https://me:password@my.service", "11ec"))
+
+    def test_expected_service(self):
+        with serve(picks(NEW)) as host:
+            old = ["expect", host, "run", *self.client(hello((OLD,))), host, self.dir / "first"]
+            self.check("BAD", self.peek(*old, PEEK_REPORT="refused"), "accepts only the new one")
+            self.check("BAD", self.peek("compare", "refused", "refused"), "refused")
+            run = ["run", *self.client(), host, self.dir / "first"]
+            self.check("STOP", self.peek("expect", "metrics.example", *run), "metrics.example:443", host)
+            done = self.peek("expect", host, *run, PEEK_REPORT="new.tsv", plain_web="yes")
+            self.check("GOOD", done, "I replayed the first message", "X25519MLKEM768", "before the connection completed")
+            data = (self.dir / "new.tsv").read_text()
+            self.assertIn("X25519MLKEM768", data)
+            self.assertNotIn("client.py", data)
+            self.check("STOP", self.peek("expect", host, *run, PEEK_REPORT="new.tsv"), "new report")
+            self.assertEqual((self.dir / "new.tsv").read_text(), data)
+            self.check("STOP", self.peek("expect", host, "run", *self.client(), "PEEK", self.dir / "first"))
+            self.check("STOP", self.peek("expect", "name:password@example.com", *run))
+            self.check("STOP", self.peek("expect", host, "image", "local"))
+            self.check("STOP", self.peek("expect", host, "run", "true", PEEK_REPORT="missing"))
+            self.check("STOP", self.peek("compare", "new.tsv", "missing"))
+
+    def test_no_connections(self):
+        done = self.peek("expect", "api.example", "all", "sh", "-c", "exit 7", PEEK_REPORT="empty")
+        self.check("STOP", done, "expected api.example:443", "Command exit code 7")
+        self.assertEqual((self.dir / "empty").read_text().splitlines()[-1], "end\t7\tpartial\t0")
+        self.check("STOP", self.peek("compare", "empty", "empty"))
+
+    def test_plain_request(self):
+        send = 'printf "GET http://metrics.example/ HTTP/1.0\\r\\n\\r\\n" | nc 127.0.0.1 "${http_proxy##*:}"'
+        run = ["run", "sh", "-c", send]
+        self.check("STOP", self.peek("expect", "api.example", *run), "metrics.example:80")
+        self.check("BAD", self.peek("expect", "metrics.example:80", *run, PEEK_REPORT="plain"), "plain HTTP")
+        self.assertIn("metrics.example:80\tBAD\tHTTP", (self.dir / "plain").read_text())
+
+    def test_replayed_comparison(self):
+        groups = [OLD]
+
+        def respond(line):
+            picks(*groups)(line)
+
+        with serve(respond) as host:
+            run = ["expect", host, "run", *self.client(), host, self.dir / "first"]
+            self.check("BAD", self.peek(*run, PEEK_REPORT="old"), "I replayed the first message")
+            self.assertIn("server side", (self.dir / "old").read_text())
+            groups[0] = NEW
+            self.check("GOOD", self.peek(*run, PEEK_REPORT="new"))
+            self.check("GOOD", self.peek("compare", "old", "new"), "IMPROVED", "X25519MLKEM768")
+            self.check("BAD", self.peek("compare", "new", "old"), "REGRESSION", "X25519")
+            self.check("BAD", self.peek("compare", "old", "old"))
+            self.check("GOOD", self.peek("compare", "new", "new"), "UNCHANGED")
+            self.write("partial", (self.dir / "new").read_text().split("end\t")[0])
+            self.check("STOP", self.peek("compare", "new", "partial"))
+            self.check("STOP", self.peek("compare", "absent", "new"))
+
+    def test_image(self):
+        from tests import test_checks
+
+        digest = "sha256:" + "f" * 64
+        docker = test_checks.Tools.DOCKER.replace("DIR", str(self.dir)).replace(
+            "case $* in *own-proxy)", f'case $* in *Architecture*) echo "{digest} linux/amd64";; *own-proxy)'
+        )
+        path = self.path("perl", "nc", "true", docker=docker, uname="echo Linux")
+        with serve(picks(NEW)) as host:
+            run = ["expect", host, "image", "has-tools", *self.client(), host, self.dir / "first"]
+            self.check("GOOD", self.peek(*run, path=path, wait=5, PEEK_REPORT="image"))
+            podman = self.path("perl", "nc", "true", podman=docker.replace("sha256:", ""), uname="echo Linux")
+            self.check("GOOD", self.peek(*run, path=podman, wait=5, PEEK_REPORT="podman"))
+            self.check("GOOD", self.peek("compare", "image", "podman"), "UNCHANGED", digest)
+        self.check("GOOD", self.peek("compare", "image", "image"), digest)
+        text = (self.dir / "image").read_text()
+        self.write("arm", text.replace("linux/amd64", "linux/arm64"))
+        self.check("STOP", self.peek("compare", "image", "arm"))
+
+    def test_whole(self):
+        with serve(picks(NEW)) as host, serve(picks(OLD)) as other:
+            client = " ".join(self.client())
+            first = f"{client} {host} {self.dir}/first"
+            last = f"{client} {other} {self.dir}/first"
+
+            def follow(name, steps, expect=host):
+                return self.peek("expect", expect, "all", "sh", "-c", steps, PEEK_REPORT=name, wait=10)
+
+            self.check("GOOD", follow("one", first), "I saw during the run")
+            self.check("GOOD", follow("two", f"echo secret-text; {first}; {first}"))
+            self.assertNotIn("secret-text", (self.dir / "two").read_text())
+            self.check("GOOD", self.peek("compare", "one", "two"), "UNCHANGED")
+            self.check("STOP", follow("missing", first, other), "expected", other)
+            self.check("BAD", follow("failed", f"{first}; {last}; exit 7"), "code 7")
+            self.check("STOP", self.peek("compare", "one", "failed"))
+            self.check("BAD", follow("both", f"{last}; {first}"))
+            self.check("BAD", self.peek("compare", "one", "both"), "ADDED")
+            self.check("STOP", self.peek("compare", "both", "one"), "MISSING")
+            lines = (self.dir / "both").read_text().splitlines(keepends=True)
+            self.write("dropped", "".join(lines[:1] + lines[2:]))
+            self.check("STOP", self.peek("compare", "one", "dropped"))

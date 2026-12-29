@@ -16,7 +16,23 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from tests.helpers import NEW, OLD, PEEK, REFUSED, ROOT, SHELLS, Case, extension, groups_in, hello, picks, read_hello, reply, serve
+from tests.helpers import (
+    NEW,
+    OLD,
+    PEEK,
+    REFUSED,
+    ROOT,
+    SHELLS,
+    Case,
+    extension,
+    groups_in,
+    hello,
+    picks,
+    read_hello,
+    reply,
+    run_steps,
+    serve,
+)
 from tests.test_messages import packet
 
 
@@ -442,7 +458,7 @@ class Server(Case):
                 port = host.split(":")[1]
                 for address in f"[::1]:{port}", f"https://[::1]:{port}/x":
                     self.check("GOOD", self.peek("server", address), "[::1]:", " accepts the new lock")
-                self.check("GOOD", self.peek("run", *self.client(), f"[::1]:{port}", self.dir / "first"), "::1 use the new lock")
+                self.check("GOOD", self.peek("run", *self.client(), f"[::1]:{port}", self.dir / "first"), "::1 chose to use the new lock")
         except OSError:
             self.skipTest("this computer has no ::1")
         self.assertNotIn(b"::1", b"".join(seen), "a plain address is not a server name")
@@ -496,7 +512,9 @@ class Server(Case):
 class Program(Case):
     def test_both_new(self):
         with serve(picks(NEW, OLD)) as host:
-            self.check("GOOD", self.peek("run", *self.client(), host, self.dir / "first"), "127.0.0.1 use the new lock, X25519MLKEM768.")
+            self.check(
+                "GOOD", self.peek("run", *self.client(), host, self.dir / "first"), "127.0.0.1 chose to use the new lock, X25519MLKEM768."
+            )
 
     def test_who_has_the_old_lock(self):
         for program, server, texts in (
@@ -1654,25 +1672,21 @@ class Everywhere(Case):
         self.check("STOP", self.peek("--url=https://a.invalid/app?pwd=Hunter2"), 'I do not know "--url".')
 
     def test_nothing_starts_during_the_cleanup(self):
-        script = PEEK.read_text().removesuffix('main "$@"\n')
         steps = "mkdir -p t/x; [ $1 = no ] || : >t/over; keep t/x/program touch ran; cat t/x/program.end"
         for over, code in ("no", "0"), ("yes", "1"):
-            done = subprocess.run(["sh", "-c", script + steps, "sh", over], cwd=self.dir, capture_output=True, text=True, check=False)
+            done = run_steps(self.dir, steps, over)
             self.assertEqual((done.stdout.strip(), (self.dir / "ran").exists()), (code, over == "no"))
             (self.dir / "ran").unlink(missing_ok=True)
 
     def test_two_listeners_never_share_a_port(self):
-        script = PEEK.read_text().removesuffix('main "$@"\n')
         # This od always gives the same number first, and then others.
         steps = """has_perl=; tmp=$PWD/t; mkdir -p t; echo 0 >n
         od() { n=$(($(cat n) + 1)); echo $n >n; echo $((n / 3)); }; keep() { :; }
         await t/a t/one; await t/b t/two; wait; ls t | grep port"""
-        done = subprocess.run(["sh", "-c", script + steps], cwd=self.dir, capture_output=True, text=True, check=False)
+        done = run_steps(self.dir, steps)
         self.assertEqual(done.stdout.split(), ["port-20000", "port-20001"])
         # It gives up when our folder is gone, for example after Control-C.
-        done = subprocess.run(
-            ["sh", "-c", script + "tmp=/nowhere; await x y || echo gave up"], capture_output=True, text=True, timeout=20, check=False
-        )
+        done = run_steps(self.dir, "tmp=/nowhere; await x y || echo gave up", timeout=20)
         self.assertEqual(done.stdout, "gave up\n")
 
     @unittest.skipUnless(shutil.which("perl"), "needs Perl")
@@ -1712,13 +1726,10 @@ class Everywhere(Case):
 
     def test_no_helper_waits_for_ever(self):
         # Nobody opens the other end of this pipe.
-        script = PEEK.read_text().removesuffix('main "$@"\n')
         steps = """tmp=$PWD/t; mkdir -p t/x; mkfifo t/x/in; [ $1 = early ] || : >t/over
         { helper t/x/a || exit; echo waits; exec 3>t/x/in; } & sleep 1; clean_up; wait; ls t 2>/dev/null; echo over"""
         for when, want in ("early", "waits\nover\n"), ("late", "over\n"):
-            done = subprocess.run(
-                ["sh", "-c", script + steps, "sh", when], cwd=self.dir, capture_output=True, text=True, timeout=20, check=False
-            )
+            done = run_steps(self.dir, steps, when, timeout=20)
             self.assertEqual(done.stdout, want, done.stderr)
 
     def test_stop_with_control_c(self):
@@ -1887,7 +1898,7 @@ esac"""
             words = ("image", "has-tools", *self.client(), host, self.dir / "first")
             own = "http://127.0.0.1:9"
             done = self.peek(*words, path=path, wait=5, JAVA_TOOL_OPTIONS="-Dpassword=secret", HTTPS_PROXY=own)
-            self.check("GOOD", done, "has-tools and 127.0.0.1 use the new lock")
+            self.check("GOOD", done, "first message from has-tools", "127.0.0.1 chose to use the new lock")
             # With a remote Docker, the docker command itself uses a proxy. We must not catch that one.
             self.assertEqual((self.dir / "docker-proxy").read_text().split()[-1], own)
             self.assertRegex((self.dir / "container-proxy").read_text().split()[-1], r"^http://127\.0\.0\.1:\d{4,5}$")
@@ -1934,7 +1945,9 @@ class Action(Case):
         text = (ROOT / "action.yml").read_text().split("      run: |\n")[1]
         script = "\n".join(line[8:] for line in text.splitlines())
         fake = self.write(
-            "peek.sh", 'printf "<%s>" "$@" >>asked; echo >>asked; read -r code rest <codes; echo "$rest" >codes; exit "${code:-0}"'
+            "peek.sh",
+            'echo "$PEEK_REPORT" >seen; printf "<%s>" "$@" >>asked; echo >>asked; '
+            'read -r code rest <codes; echo "$rest" >codes; exit "${code:-0}"',
         )
         self.write("codes", codes + "\n")
         self.write("asked", "")
@@ -1952,6 +1965,15 @@ class Action(Case):
         self.assertEqual(self.act(server=" a.com  b.com:8443 *\n"), (0, ["<server><a.com><b.com:8443><*>"]))
         self.assertEqual(self.act(all=run, list="my list.txt"), (0, [f"<all><sh><-c><{run}>", "<list><my list.txt>"]))
         self.assertEqual((self.dir / "summary").read_text().count("```"), 12, "each answer is on the summary page")
+
+    def test_action_requires_a_command_for_the_destination(self):
+        scratch = self.write("peek-answer", "keep")
+        self.assertEqual(self.act(report=scratch, run="client")[0], 0)
+        self.assertEqual((self.dir / "seen").read_text().strip(), scratch)
+        self.assertEqual(Path(scratch).read_text(), "keep")
+        self.assertEqual(self.act(expect="app", run="client"), (0, ["<expect><app><run><sh><-c><client>"]))
+        self.assertEqual(self.act(expect="app", image="img"), (2, []))
+        self.assertEqual(self.act(report="out", run="client", all="client"), (2, []))
 
     def test_the_worst_answer_wins(self):
         for codes, worst in {"0 0 0": 0, "1 0 0": 1, "0 1 2": 2, "2 1 0": 2}.items():
