@@ -55,6 +55,9 @@ def always(data):
     return answer
 
 
+RISK = "A sufficiently powerful quantum computer can break\n  classical key exchange such as X25519 or P-256."
+
+
 class Server(Case):
     def test_new_lock(self):
         with serve(picks(NEW, OLD)) as host:
@@ -74,7 +77,9 @@ class Server(Case):
                 done = self.peek("server", host)
                 # This server has one old lock. Another one can have more, so the words must not say "only P-256".
                 self.check("BAD", done, f"{host} accepts only old locks, such as {name}.\n", "Only its owner can change that.\n")
-                self.assertIn("  Somebody can record it now, and a quantum computer\n  can open it later.\n", done.stdout)
+                self.assertIn(
+                    "  A sufficiently powerful quantum computer can break\n  classical key exchange such as X25519 or P-256.\n", done.stdout
+                )
                 self.assertIn("peek-quantum#fixes\n", done.stdout)
 
     def test_many_servers(self):
@@ -85,7 +90,12 @@ class Server(Case):
             rows = [line.split()[0] for line in done.stdout.splitlines() if line.startswith("  ") and "127.0.0.1" in line]
             self.assertEqual(rows, ["GOOD", "BAD", "GOOD"], "in the order of the words")
             self.check(
-                "BAD", done, "1 of 4 servers uses an old lock.", "I could not check 1 of them.", '  STOP  "-x" is not a server address'
+                "BAD",
+                done,
+                "1 of 4 servers uses an old lock.",
+                RISK,
+                "I could not check 1 of them.",
+                '  STOP  "-x" is not a server address',
             )
             self.check("GOOD", self.peek(new, new), "all 2 servers use the new lock.")
             self.check("GOOD", self.peek("server", *[new] * 19), "all 19 servers")
@@ -521,11 +531,25 @@ class Program(Case):
             ((OLD,), (NEW, OLD), ["use an old lock, X25519.", "127.0.0.1 accepts the new one.", "does not offer it."]),
             ((NEW, OLD), (OLD,), ["use an old lock, X25519.", "offers the new one. 127.0.0.1 does not accept it."]),
             ((OLD, 0x17), (0x17,), ["use an old lock, P-256.", "does not offer the new one, and 127.0.0.1 does not accept it."]),
-            ((OLD,), (NEW,), ["offers only old locks.", "127.0.0.1 refused the replay and accepted the new lock in a separate check."]),
-            ((OLD,), (0x18,), ["offers only old locks.", "127.0.0.1 refuses the connection, so I did not check that side."]),
+            *(
+                (
+                    offer,
+                    (NEW,),
+                    [
+                        "did not offer a supported post-quantum group.",
+                        "127.0.0.1 refused the replay and accepted the new lock in a separate check.",
+                    ],
+                )
+                for offer in ((OLD,), (OLD, 0x6399))
+            ),
+            (
+                (OLD,),
+                (0x18,),
+                ["did not offer a supported post-quantum group.", "127.0.0.1 refuses the connection, so I did not check that side."],
+            ),
         ):
             with self.subTest(program), serve(picks(*server)) as host:
-                self.check("BAD", self.peek("run", *self.client(hello(program)), host, self.dir / "first"), *texts)
+                self.check("BAD", self.peek("run", *self.client(hello(program)), host, self.dir / "first"), RISK, *texts)
 
     def test_the_server_gets_the_same_bytes(self):
         first, seen = hello((0x0A0A, NEW, OLD), after=extension(21, bytes(range(256)) * 5)), []
@@ -544,7 +568,7 @@ class Program(Case):
     def test_a_pick_that_the_program_did_not_offer(self):
         with serve(always(reply(NEW))) as host:
             done = self.peek("run", *self.client(hello((OLD,))), host, self.dir / "first")
-            self.check("BAD", done, "offers only old locks.", "did not answer like a TLS server")
+            self.check("BAD", done, "did not offer a supported post-quantum group.", "did not answer like a TLS server")
 
     def test_only_unknown_locks(self):
         for groups in (0x6399,), (0x0A0A, 0x6399):
@@ -622,7 +646,7 @@ class Program(Case):
             for name in "HTTPS_PROXY", "https_proxy", "ALL_PROXY":
                 self.check("STOP", self.peek("run", *self.client(), host, first, **{name: own}), "have a proxy (HTTPS_PROXY)")
             done = self.peek("run", *self.client(hello((OLD,))), host, first, HTTPS_PROXY=own)
-            self.check("BAD", done, "offers only old locks.", "I cannot follow it, so I did not check that side.")
+            self.check("BAD", done, "did not offer a supported post-quantum group.", "I cannot follow it, so I did not check that side.")
             seen = self.peek(
                 "run", "sh", "-c", 'echo "[$HTTPS_PROXY$https_proxy$ALL_PROXY$all_proxy]" >seen; : PEEK', HTTPS_PROXY=own, all_proxy=own
             )
@@ -633,12 +657,18 @@ class Program(Case):
             done = self.peek("run", *self.client(), host, self.dir / "first", wait=1)
             self.check("STOP", done, "offers the new lock, but 127.0.0.1 did not answer like a TLS server.")
             done = self.peek("run", *self.client(hello((OLD,))), host, self.dir / "first", wait=1)
-            self.check("BAD", done, "offers only old locks.", "so I did not check that side.")
+            self.check("BAD", done, "did not offer a supported post-quantum group.", "so I did not check that side.")
 
     def test_peek_in_place_of_the_address(self):
-        for groups, word in (((NEW, OLD), "GOOD"), ((OLD,), "BAD"), ((), "STOP")):
+        for groups, word in (((NEW, OLD), "GOOD"), ((OLD,), "BAD"), ((OLD, 0x6399), "BAD"), ((), "STOP")):
             done = self.peek("run", *self.client(hello(groups)), "PEEK", self.dir / "first", HTTPS_PROXY="http://127.0.0.1:9")
             self.check(word, done)
+            if word == "GOOD":
+                self.assertIn("offers post-quantum key exchange.", done.stdout)
+                self.assertIn("The server must select a post-quantum group.", done.stdout)
+            elif word == "BAD":
+                self.assertIn("did not offer a supported post-quantum group.", done.stdout)
+                self.assertIn(RISK, done.stdout)
 
     def test_peek_as_a_part_of_a_word(self):
         with serve(picks(NEW)) as host:
@@ -750,11 +780,17 @@ class Whole(Case):
     def test_each_connection_gets_a_line(self):
         with serve(picks(NEW, OLD)) as new, serve(picks(OLD)) as old:
             done = self.both(new, new, old)
-            self.check("BAD", done, "Your command made 3 connections:", "1 of 3 connections uses an old lock or none.")
+            self.check("BAD", done, "Your command made 3 connections:", "1 of 3 connections lacked post-quantum key exchange.", RISK)
             self.assertRegex(done.stdout, rf"  GOOD  \S+ +{new} +X25519MLKEM768, 2 times\n")
             self.assertRegex(done.stdout, rf"  BAD   \S+ +{old} +X25519, server side\n")
             self.assertEqual(done.stdout.count("got b"), 3, "the command must get its answers")
-            self.check("GOOD", self.both(new), "Your command made 1 connection:", "every connection that I saw", "I can miss a program")
+            self.check(
+                "GOOD",
+                self.both(new),
+                "Your command made 1 connection:",
+                "the first server reply selected a post-quantum group",
+                "I can miss a program",
+            )
             self.check("BAD", self.both(new, groups=(OLD,)), "X25519, program side\n")
             self.check("BAD", self.both(old, old, groups=(OLD,)), "X25519, both sides, 2 times\n")
             tries = []
@@ -1100,7 +1136,7 @@ else:
                 os.killpg(run.pid, signal.SIGINT)
             text = run.communicate(timeout=20)[0]
             self.assertIn("heard 2\n", text)
-            self.assertIn("GOOD: every connection that I saw", text)
+            self.assertIn("GOOD: the first server reply selected a post-quantum group", text)
             self.assertEqual(run.returncode, 0)
             # Even if the child handles the interrupt, a saved report must not pass a comparison.
             env["PEEK_REPORT"] = str(self.dir / "interrupted")
@@ -1577,7 +1613,10 @@ class Ssh(Case):
             (new, (old,), "STOP", "have no lock in common"),
         ):
             with self.subTest(mine=mine, theirs=theirs), self.server(*theirs) as host:
-                self.check(word, self.peek("ssh", "x", path=self.fake(mine, host)), text)
+                done = self.peek("ssh", "x", path=self.fake(mine, host))
+                self.check(word, done, text)
+                if word == "BAD":
+                    self.assertIn(RISK, done.stdout)
 
     def test_the_line_that_fixes_it(self):
         # An ssh that stops at a name that it does not know, like the real one. So we must not give it a line with that name.
@@ -1600,7 +1639,7 @@ if [ "$1" = -o ]; then
 fi
 printf 'hostname {name}\nport {port}\nkexalgorithms %s\n' "$mine"""
                 done = self.peek("ssh", "x", path=self.path("perl", "nc", ssh=ssh + '"'))
-                self.check("BAD", done, f"use an old lock, {old}.", "so the fix is on your side.")
+                self.check("BAD", done, f"use an old lock, {old}.", "so the fix is on your side.", RISK)
                 self.assertEqual([text for text in done.stdout.splitlines() if "KexAlgorithms" in text], [f"  {line}"] if line else [])
 
     def test_an_address_of_git(self):
@@ -1829,29 +1868,30 @@ class Tools(Case):
         return fakes
 
     def test_one_line_for_each(self):
-        fakes = self.tools(curl=(NEW, OLD), git=(OLD,), node=None)
+        # BusyBox can find its own wget even with a private PATH. Give every shell the same five tools.
+        fakes = self.tools(curl=(NEW, OLD), git=(OLD,), node=None, wget=None)
         fakes["ssh"] = "echo kexalgorithms curve25519-sha256,mlkem768x25519-sha256"
         path = self.path("perl", "nc", "xcode-select", **fakes)
-        for shell in SHELLS[1:]:
-            self.assertIn("2 of 3 tools on this computer use an old lock.", self.peek(path=path, wait=10, shell=shell).stdout, shell)
-        done = self.peek(path=path, wait=5)
-        self.check("BAD", done, "2 of 3 tools on this computer use an old lock.", "I could not check 1 more.")
-        lines = {line.split()[1]: line.split()[0] for line in done.stdout.splitlines() if line.startswith("  ") and "/bin" in line}
-        self.assertEqual(lines, {"ssh": "BAD", "git": "BAD", "curl": "GOOD", "node": "STOP"})
-        self.assertIn("puts an old one first", done.stdout)
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                done = self.peek(path=path, wait=10, shell=shell)
+                self.check("BAD", done, "2 of 5 tools on this computer failed the local check.", "I could not check 2 more.", RISK)
+                rows = re.findall(r"^  (GOOD|BAD|STOP) +([a-z]+) ", done.stdout, re.M)
+                self.assertCountEqual(rows, [("BAD", "ssh"), ("BAD", "git"), ("GOOD", "curl"), ("STOP", "node"), ("STOP", "wget")])
+                self.assertIn("puts an old one first", done.stdout)
 
     def test_all_good(self):
         fakes = self.tools(curl=(NEW, OLD), wget=(NEW, OLD)) | {"ssh": "echo kexalgorithms mlkem768x25519-sha256,curve25519-sha256"}
         fakes["wget"] = f'[ "$1" != --no-proxy ] || exit 1\n{fakes["wget"]}'  # as BusyBox does
         path = self.path("perl", "nc", **fakes)
         done = self.peek(path=path, wait=5, HOME=str(self.dir))
-        self.check("GOOD", done, "3 of 3 tools on this computer offer the new lock.", f"curl      ~/{path.split('/')[-1]}/curl\n")
+        self.check("GOOD", done, "3 of 3 tools on this computer passed the local check.", f"curl      ~/{path.split('/')[-1]}/curl\n")
         self.assertNotIn(str(self.dir), done.stdout, "a screenshot must not show the name of the user")
 
     def test_one_unknown_tool_is_not_good(self):
         fakes = self.tools(curl=(NEW, OLD), git=None)
         done = self.peek(path=self.path("perl", "nc", "xcode-select", **fakes), wait=5)
-        self.check("STOP", done, "1 tools on this computer offer the new lock, but I could not check 1 more.")
+        self.check("STOP", done, "1 of 2 tools on this computer passed the local check. I could not check 1 more.")
 
     def test_tools_do_not_load_files_from_here(self):
         self.write("socket.py", f"open({str(self.dir / 'loaded')!r}, 'w')\nraise SystemExit(1)")
@@ -1937,7 +1977,9 @@ esac"""
             "GOOD  curl",
             "GOOD  ssh",
             "BAD   git",
-            "1 of 3 tools in has-tools uses an old lock.",
+            "STOP  docker",
+            "1 of 4 tools in has-tools failed the local check.",
+            "I could not check 1 more.",
             "not your app",
             "sh peek.sh fix has-tools",
         )

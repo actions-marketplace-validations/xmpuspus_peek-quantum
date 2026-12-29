@@ -1,6 +1,7 @@
 Output tmp/hero.mp4
 Source demo/look.tape
-Set Height 736
+Set Width 1460
+Set Height 688
 Set FontSize 27
 Set TypingSpeed 29ms
 Hide
@@ -19,5 +20,5 @@ Type "sh peek.sh image python:3.12-slim-trixie \"
 Enter
 Type "pip index versions requests -i https://PEEK/simple"
 Enter
-Wait+Screen@45s /accepts it too/
+Wait+Screen@45s /server must select a post-quantum group/
 Sleep 1800ms
